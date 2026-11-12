@@ -10,7 +10,7 @@
 // (google_apps_script_loader.js). Deployments run whatever is on the branch
 // the loader points at — edit, commit, push to deploy.
 // ============================================================================
-var IRONBANK_VERSION = "1.14.1";
+var IRONBANK_VERSION = "1.15.0";
 var IRONBANK_SCHEMA_VERSION = "1";   // Notion schema generation this code expects (see onboarding.py)
 
 // ==========================================
@@ -192,7 +192,10 @@ function doPost(e) {
             logToSheet("⚠️ [doPost] Ignored duplicate Telegram retry for update_id: " + updateId);
             return HtmlService.createHtmlOutput("OK");
           }
-          cache.put(updateId, "1", 300); // cache for 5 minutes
+          // 6 hours (the cache maximum). It was 5 minutes, but Telegram re-sends an update it got no answer
+          // to, and an execution that hangs on Gemini answers late — a re-send after 5 minutes was processed
+          // as a new message. §35's recovery now handles killed executions, so re-sends are never needed.
+          cache.put(updateId, "1", 21600);
         }
 
         logToSheet("Incoming Telegram Update: " + JSON.stringify(update));
@@ -726,6 +729,7 @@ function finalizeExpense_(parsedJson, ctx, opts) {
 }
 
 function processExpenseText(text, geminiKey, token, chatId, messageId, ownerName) {
+  tgPendingSave_({ k: "text", text: text, mid: messageId, owner: ownerName });
   try {
     if (!geminiKey) {
       sendTelegramMessage(token, chatId, "❌ Gemini API key is missing. Add GEMINI_API_KEY to the Apps Script Script Properties.", messageId);
@@ -776,10 +780,13 @@ function processExpenseText(text, geminiKey, token, chatId, messageId, ownerName
       "ownerName": ownerName
     };
     handleGeminiFailure(token, chatId, messageId, err, retryData);
+  } finally {
+    tgPendingClear_(messageId);
   }
 }
 
 function processReceiptPhoto(photoArray, caption, geminiKey, token, chatId, messageId, ownerName) {
+  tgPendingSave_({ k: "photo", photo: [{ file_id: photoArray[photoArray.length - 1].file_id }], caption: caption, mid: messageId, owner: ownerName });
   try {
     logToSheet("📷 [processReceiptPhoto] Started. Caption: " + caption);
     
@@ -893,7 +900,82 @@ function processReceiptPhoto(photoArray, caption, geminiKey, token, chatId, mess
       "ownerName": ownerName
     };
     handleGeminiFailure(token, chatId, messageId, err, retryData);
+  } finally {
+    tgPendingClear_(messageId);
   }
+}
+
+// §35 — no message is lost to a killed execution. A single Gemini call can hang until Apps Script kills
+// the whole execution at 6 minutes, and a killed execution runs no catch or finally: the message got no
+// reply and was never logged (§34's budget is only checked BETWEEN calls, so it can't stop this). Each
+// message is now saved before Gemini is called and cleared once it is handled — logged, or answered with
+// a Retry button. An entry that outlives its execution was killed; the next sync (recoverStalledMessages_)
+// processes it again, by which time the hung model has been moved to the back of the chain.
+// One Script Property per message, so concurrent executions never overwrite each other's entries.
+var TG_PENDING_PREFIX = "TG_PENDING_";
+var TG_PENDING_DEAD_MS = 7 * 60 * 1000;   // longer than any execution can live
+
+function tgPendingSave_(entry) {
+  try {
+    var props = PropertiesService.getScriptProperties(), key = TG_PENDING_PREFIX + entry.mid;
+    var prev = JSON.parse(props.getProperty(key) || "{}");
+    entry.first = prev.first || Date.now();   // when the message first arrived, for the duplicate check
+    entry.tries = prev.tries || 0;            // set by recovery, so a message that keeps hanging gives up
+    entry.at = Date.now();
+    var v = JSON.stringify(entry);
+    if (v.length < 8500) props.setProperty(key, v);   // 9KB property cap; a longer message just isn't tracked
+  } catch (e) {}
+}
+
+function tgPendingClear_(mid) {
+  try { PropertiesService.getScriptProperties().deleteProperty(TG_PENDING_PREFIX + mid); } catch (e) {}
+}
+
+// Did the killed execution get as far as writing the row? It is killed mid-Gemini almost always, but a
+// row written just before the kill must not be logged twice. Needs the optional Original Prompt column;
+// without it, the message is reprocessed.
+function tgAlreadyLogged_(cfg, e) {
+  if (e.k !== "text" || !e.text || e.text.length > 1900 || !notionExpensesHasProp_(cfg, "Original Prompt")) return false;
+  var r = pollNotion_(cfg, "POST", "databases/" + cfg.db.expenses + "/query", { page_size: 1, filter: { and: [
+    { property: "Original Prompt", rich_text: { equals: e.text } },
+    { timestamp: "created_time", created_time: { on_or_after: new Date(e.first - 60000).toISOString() } }
+  ] } });
+  return !!(r.results && r.results.length);
+}
+
+// Called at the end of each sync. First time: process the message again, which replies as usual. If
+// that run is killed too (tries already 1), stop retrying on our own and hand it back with a Retry button.
+function recoverStalledMessages_(cfg) {
+  var token = getSetting("TELEGRAM_BOT_TOKEN"), chat = (getSetting("TELEGRAM_CHAT_ID") || "").toString().trim();
+  var gk = getSetting("GEMINI_API_KEY");
+  if (!token || !chat) return 0;
+  var all = PropertiesService.getScriptProperties().getProperties(), start = Date.now(), n = 0;
+  for (var key in all) {
+    if (key.indexOf(TG_PENDING_PREFIX) !== 0) continue;
+    var e;
+    try { e = JSON.parse(all[key]); } catch (pe) { PropertiesService.getScriptProperties().deleteProperty(key); continue; }
+    if (Date.now() - e.at < TG_PENDING_DEAD_MS) continue;          // its execution may still be running
+    if (Date.now() - start > 90000) break;                          // the rest wait for the next sync
+    try {
+      if (tgAlreadyLogged_(cfg, e)) { tgPendingClear_(e.mid); continue; }
+      var retryData = e.k === "text"
+        ? { type: "text", text: e.text, messageId: e.mid, ownerName: e.owner }
+        : { type: "photo", photoArray: e.photo, caption: e.caption || "", messageId: e.mid, ownerName: e.owner };
+      if (e.tries >= 1 || !gk) {
+        tgPendingClear_(e.mid);
+        handleGeminiFailure(token, chat, e.mid, new Error("Gemini is not responding (this message timed out twice)."), retryData);
+        continue;
+      }
+      e.tries = 1;
+      e.at = Date.now();
+      PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(e));
+      logToSheet("♻️ Recovering message " + e.mid + " whose execution was killed.");
+      n++;
+      if (e.k === "text") processExpenseText(e.text, gk, token, chat, e.mid, e.owner);
+      else processReceiptPhoto(e.photo, e.caption || "", gk, token, chat, e.mid, e.owner);
+    } catch (re) { logToSheet("recoverStalledMessages_ err: " + re); }
+  }
+  return n;
 }
 
 // ==========================================
@@ -3392,6 +3474,10 @@ function pollSplitwise(opts) {
                    skippedGroups: skippedGroups, backfilling: backfilling, allowedGroups: allowed.length, forced: !!force,
                    nonGroup: ng, retried: retried, deleted: sa.del, rePushed: sa.rep, categorized: categorized, budgetHit: budgetHit };
     scriptProps.setProperty("POLL_LAST_RUN", pollNowIso_());   // read by the /status command
+    // §35 — after POLL_LAST_RUN: recovery calls Gemini, and if that hangs too, only recovery is lost.
+    if (Date.now() - pollStart <= POLL_BUDGET_MS) {
+      try { result.recovered = recoverStalledMessages_(cfg); } catch (rse) { logToSheet("recoverStalledMessages_ err: " + rse); }
+    }
     logToSheet("pollSplitwise done: " + JSON.stringify(result));
     return result;
   } catch (err) {
@@ -4600,30 +4686,34 @@ function geminiMarkSick_(label) {
   logToSheet("🤖 " + label + " is not responding — tried after the other models for the next hour.");
 }
 
-// The in-flight marker is read and cleared straight from Script Properties, not the per-execution
-// getSetting cache: another execution may have written it since this one started.
+// One marker per call (GEMINI_INFLIGHT_<id>), so concurrent messages never overwrite each other's — a
+// single shared marker lost the evidence when two messages hung at once. Read straight from Script
+// Properties, not the per-execution getSetting cache: other executions write them.
+var GEMINI_INFLIGHT_PREFIX = "GEMINI_INFLIGHT_";
+
 function geminiInflightStart_(label) {
   var id = Utilities.getUuid().substring(0, 8);
-  try { PropertiesService.getScriptProperties().setProperty("GEMINI_INFLIGHT", JSON.stringify({ label: label, at: Date.now(), id: id })); } catch (e) {}
+  try { PropertiesService.getScriptProperties().setProperty(GEMINI_INFLIGHT_PREFIX + id, JSON.stringify({ label: label, at: Date.now() })); } catch (e) {}
   return id;
 }
 
 function geminiInflightEnd_(id) {
-  try {
-    var props = PropertiesService.getScriptProperties();
-    var m = JSON.parse(props.getProperty("GEMINI_INFLIGHT") || "{}");
-    if (m.id === id) props.deleteProperty("GEMINI_INFLIGHT");
-  } catch (e) {}
+  try { PropertiesService.getScriptProperties().deleteProperty(GEMINI_INFLIGHT_PREFIX + id); } catch (e) {}
 }
 
 // A marker older than any execution can live means the call that wrote it never returned.
 function geminiInflightReap_() {
   try {
-    var props = PropertiesService.getScriptProperties();
-    var m = JSON.parse(props.getProperty("GEMINI_INFLIGHT") || "{}");
-    if (m.label && Date.now() - m.at > GEMINI_INFLIGHT_STALE_MS) {
-      props.deleteProperty("GEMINI_INFLIGHT");
-      geminiMarkSick_(m.label);
+    var props = PropertiesService.getScriptProperties(), all = props.getProperties();
+    if (all.GEMINI_INFLIGHT) props.deleteProperty("GEMINI_INFLIGHT");   // 1.14.1's single marker
+    for (var key in all) {
+      if (key.indexOf(GEMINI_INFLIGHT_PREFIX) !== 0) continue;
+      var m = {};
+      try { m = JSON.parse(all[key]) || {}; } catch (pe) {}
+      if (!m.label || Date.now() - m.at > GEMINI_INFLIGHT_STALE_MS) {
+        props.deleteProperty(key);
+        if (m.label) geminiMarkSick_(m.label);
+      }
     }
   } catch (e) {}
 }
