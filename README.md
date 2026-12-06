@@ -34,7 +34,7 @@ SETTLE     Splitwise — native settlement + authoritative balances
 - **Manage people from the chat** — `/unmapped` walks through everyone missing a Splitwise identity or default group with one-tap buttons; `/setgroup pall edg` changes someone's default group (`none` to settle directly); `/alias mangalik mang` teaches a nickname.
 - **Review queue** — `/flags` steps through every expense the sync flagged for you (a share absorbed, a bill replaced, a deletion on Splitwise) and clears or resolves each with a tap.
 - **Housekeeping** — `/sync` (run the sync now), `/status` (sync health + what needs attention), `/help`.
-- **Gemini fallback chain** — requests go to `gemini-3.7-flash`, then `gemini-3.8-flash` (low thinking), `gemini-3.6-flash` and `gemini-2.5-flash`, moving on whenever one hits its rate limit or refuses a request. Each model has its own free-tier quota (20 requests a day), so the chain covers about 80 messages a day; a model whose daily quota runs out is skipped until it resets. Change the order with the `GEMINI_MODELS` Script Property (comma-separated; add `@low` for low thinking). `/status` shows the chain.
+- **Gemini fallback chain** — requests go to `gemini-3.6-flash`, then `gemini-3.5-flash-lite`, `gemini-3.8-flash` (low thinking) and `gemini-4-hydrogen` (low thinking), moving on whenever one hits its rate limit, refuses a request, stalls, or returns an answer that isn't valid JSON. Each model has its own free-tier quota, and 3.5 Flash-Lite's is large, so the chain practically never runs dry. A model whose daily quota runs out is skipped until it resets; one that stalls is tried last for an hour. Change the order with the `GEMINI_MODELS` Script Property (comma-separated; add `@low` for low thinking) — retired model ids there are swapped for their replacements automatically. `/status` shows the chain, Telegram's delivery queue, and any Splitwise groups not being imported. A message whose run is killed mid-way is picked up again by the next sync.
 
 ## The two rules
 
@@ -116,7 +116,7 @@ Everything lives in Apps Script **Script Properties** (⚙ Project Settings). Yo
 | Key | Secret? | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | 🔒 | The bot + auth for the tiny config API |
-| `GEMINI_API_KEY` | 🔒 | Parsing (Gemini 2.5 Flash) |
+| `GEMINI_API_KEY` | 🔒 | Parsing (Gemini Flash models) |
 | `SPLITWISE_TOKEN` | 🔒 | Splitwise v3.0 REST (Personal Access Token) |
 | `NOTION_TOKEN` | 🔒 | Notion integration token |
 | `GITHUB_TOKEN` | 🔒 | Only for private forks (loader fetch) |

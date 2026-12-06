@@ -10,7 +10,7 @@
 // (google_apps_script_loader.js). Deployments run whatever is on the branch
 // the loader points at — edit, commit, push to deploy.
 // ============================================================================
-var IRONBANK_VERSION = "1.15.0";
+var IRONBANK_VERSION = "1.16.0";
 var IRONBANK_SCHEMA_VERSION = "1";   // Notion schema generation this code expects (see onboarding.py)
 
 // ==========================================
@@ -681,6 +681,27 @@ function finalizeExpense_(parsedJson, ctx, opts) {
     return;
   }
   logToSheet(tag + " Saved to Notion. Page: " + notionPageId);
+  // §35 — the message is in the ledger now: nothing left for recovery to redo, even if this execution
+  // dies sending the reply (photos have no Original Prompt to check, so this is their only guard).
+  tgPendingClear_(messageId);
+
+  // §36 — everything below is the reply. It used to share the caller's catch with the Gemini call, so a
+  // hiccup here (a Telegram network error, an alias save) showed "Error parsing transaction" with a Retry
+  // button for an expense that WAS logged — and Retry logged it a second time.
+  try {
+    finalizeReply_(parsedJson, ctx, opts, resolution, notionPageId, syncNote, sumWarn);
+  } catch (postErr) {
+    logToSheet("⚠️ " + tag + " reply failed after the expense was saved: " + postErr);
+    try {
+      sendTelegramMessage(token, chatId, "✅ Logged ₹" + Number(parsedJson.total_amount).toFixed(2) + " — " +
+        (parsedJson.description || "expense") + ". (The full reply couldn't be sent; the expense is saved — don't re-send it.)",
+        messageId, "", { inline_keyboard: [[{ text: "🗑️ Delete", callback_data: "delete_" + notionPageId }]] });
+    } catch (e2) {}
+  }
+}
+
+function finalizeReply_(parsedJson, ctx, opts, resolution, notionPageId, syncNote, sumWarn) {
+  var token = opts.token, chatId = opts.chatId, messageId = opts.messageId, cfg = ctx.cfg;
 
   // §14 — learn aliases from Gemini fuzzy-resolves (typed → canonical), enforcing the uniqueness invariant.
   if (cfg && resolution) {
@@ -699,7 +720,7 @@ function finalizeExpense_(parsedJson, ctx, opts) {
         "📅 **Date:** " + parsedJson.date + "\n" +
         "📝 **Desc:** " + parsedJson.description + " (" + parsedJson.category + ")\n") +
     "💳 **Mode:** " + payMode + "\n" +
-    "💰 **Total:** ₹" + parsedJson.total_amount.toFixed(2) + " paid by **" + parsedJson.payer + "**\n\n" +
+    "💰 **Total:** ₹" + Number(parsedJson.total_amount).toFixed(2) + " paid by **" + parsedJson.payer + "**\n\n" +
     "👥 **Split:**\n";
 
   for (var i = 0; i < parsedJson.splits.length; i++) {
@@ -708,7 +729,7 @@ function finalizeExpense_(parsedJson, ctx, opts) {
       for (var ui = 0; ui < resolution.unknown.length; ui++) if (resolution.unknown[ui] === sn) { mark = " _(new — set up in Notion)_"; break; }
       if (!mark) for (var qi = 0; qi < resolution.ambiguous.length; qi++) if (resolution.ambiguous[qi].typed === sn) { mark = " _(ambiguous — pick below)_"; break; }
     }
-    reply += "- " + sn + ": ₹" + parsedJson.splits[i].amount.toFixed(2) + mark + "\n";
+    reply += "- " + sn + ": ₹" + Number(parsedJson.splits[i].amount).toFixed(2) + mark + "\n";
   }
   reply += syncNote + sumWarn;
   // §29 — which model in the fallback chain read this message, so a fallback is visible where it happens.
@@ -765,7 +786,7 @@ function processExpenseText(text, geminiKey, token, chatId, messageId, ownerName
     };
 
     var gen = geminiGenerate_(geminiKey, payload, "[processExpenseText]");
-    var parsedJson = JSON.parse(gen.text);
+    var parsedJson = gen.json;
 
     finalizeExpense_(parsedJson, ctx, {
       kind: "text", token: token, chatId: chatId, messageId: messageId, ownerName: ownerName,
@@ -873,7 +894,7 @@ function processReceiptPhoto(photoArray, caption, geminiKey, token, chatId, mess
     // if every model returns nothing, throw — the same outcome as the old explicit empty-response check.
     var gen = geminiGenerate_(geminiKey, payload, "📷 [processReceiptPhoto]");
     logToSheet("📷 [processReceiptPhoto] Answered by " + gen.model);
-    var parsedJson = JSON.parse(gen.text);
+    var parsedJson = gen.json;
     logToSheet("📷 [processReceiptPhoto] Extracted Data: " + JSON.stringify(parsedJson));
 
     // Check if invalid receipt
@@ -2371,8 +2392,14 @@ function pollCatalogGroups_(cfg, groups) {
           { properties: { "Name": { title: [{ text: { content: nm } }] } } });
       }
     } else {
-      pollNotion_(cfg, "POST", "pages", { parent: { database_id: cfg.db.groups },
+      var newPage = pollNotion_(cfg, "POST", "pages", { parent: { database_id: cfg.db.groups },
         properties: { "Name": { title: [{ text: { content: nm } }] }, "Splitwise Group ID": { number: g.id } } });
+      // §36 — say so. A new group starts un-Allowed (the user's call), and nothing used to mention it:
+      // a whole trip's worth of expenses stayed out of Notion unnoticed. Not on the very first catalog
+      // run (onboarding), which would announce every group the user has ever been in.
+      if (Object.keys(existing).length && newPage && newPage.id) {
+        try { notifyNewGroup_(newPage.id, nm); } catch (ne) { logToSheet("notifyNewGroup_ err: " + ne); }
+      }
     }
   }
 
@@ -3046,7 +3073,7 @@ function pollCategorizeImports_(cfg, pollStart) {
     };
     var byIdx = {};
     try {
-      var cats = JSON.parse(geminiGenerate_(geminiKey, payload, "[pollCategorizeImports_]").text);
+      var cats = geminiGenerate_(geminiKey, payload, "[pollCategorizeImports_]").json;
       for (var c = 0; c < cats.length; c++) byIdx[cats[c].index] = cats[c].category;
     } catch (gerr) {
       logToSheet("pollCategorizeImports_: Gemini failed — " + gerr + " (remaining imports retry next run)");
@@ -3774,10 +3801,33 @@ function cmdStatus_(cfg) {
     }
     if (bf.length) backfills = "\nBackfill in progress: " + bf.join(", ");
   } catch (e2) { logToSheet("cmdStatus_ backfill err: " + e2); }
+  // §36 — groups whose expenses are NOT being imported. A new Splitwise group lands in Notion → Groups
+  // unticked, and nothing said so: a whole trip's expenses silently stayed out of the ledger.
+  var skipped = "";
+  try {
+    var off = cmdGroups_(cfg).filter(function (g) { return !g.allowed; }).map(function (g) { return mdEsc_(g.name); });
+    if (off.length) skipped = "\nNot imported (tick Allowed in Notion → Groups): " + off.join(", ");
+  } catch (e3) { logToSheet("cmdStatus_ groups err: " + e3); }
   return "🩺 **Status**\n" +
          "Last sync: " + last + " (/sync runs it now)\n" +
          "Parked expenses (Needs mapping): " + parked + (parked !== "0" ? " — set the person up in Notion → People" : "") + "\n" +
-         "Pending sync actions: " + actions + backfills + "\n" + geminiStatusLine_();
+         "Pending sync actions: " + actions + backfills + skipped + "\n" + geminiStatusLine_() + telegramHookLine_();
+}
+
+// §36 — Telegram's own view of delivery. When the bot "stalls", this says whether messages are queued
+// at Telegram (waiting for earlier slow ones) and the last delivery error Telegram saw.
+function telegramHookLine_() {
+  try {
+    var r = UrlFetchApp.fetch("https://api.telegram.org/bot" + getSetting("TELEGRAM_BOT_TOKEN") + "/getWebhookInfo",
+      { muteHttpExceptions: true });
+    var wi = (JSON.parse(r.getContentText()) || {}).result || {};
+    var line = "\nTelegram: " + (wi.pending_update_count || 0) + " update(s) queued for delivery";
+    if (wi.last_error_date && Date.now() / 1000 - wi.last_error_date < 86400) {
+      line += "; last delivery error " + Utilities.formatDate(new Date(wi.last_error_date * 1000), "GMT+5:30", "d MMM HH:mm") +
+        ": " + mdEsc_(String(wi.last_error_message || "").substring(0, 120));
+    }
+    return line;
+  } catch (e) { return ""; }
 }
 
 // ==========================================
@@ -4428,6 +4478,24 @@ function registerBotCommands_() {
 }
 
 // ---- button dispatch -----------------------------------------------------------------------------
+// §36 — a new Splitwise group, with a button to start importing it. Ticking Allowed is all the button
+// does; the next sync backfills the group exactly as if it had been ticked in Notion.
+function notifyNewGroup_(groupPageId, name) {
+  var token = getSetting("TELEGRAM_BOT_TOKEN"), chat = (getSetting("TELEGRAM_CHAT_ID") || "").toString().trim();
+  if (!token || !chat) return;
+  var id = ibCtxPut_({ gpage: groupPageId, name: name });
+  sendTelegramMessage(token, chat, "🆕 New Splitwise group: *" + mdEsc_(name) + "*\nIts expenses won't reach Notion until it's allowed. " +
+    "Import it, or ignore this to keep it out (you can tick *Allowed* in Notion → Groups any time).", null, "Markdown",
+    { inline_keyboard: [[ibBtn_("✅ Import this group", "ga", id, "y")]] });
+}
+
+function cbGroupAllow_(cfg, token, chatId, messageId, callbackId, ctx) {
+  pollNotion_(cfg, "PATCH", "pages/" + ctx.gpage, { properties: { "Allowed": { checkbox: true } } });
+  PUSH_GROUPS_CACHE_ = {};
+  answerCallbackQuery(token, callbackId, "✅ Allowed");
+  editTelegramMessage(token, chatId, messageId, "✅ *" + mdEsc_(ctx.name) + "* is allowed — its expenses import on the next sync (within ~15 min).");
+}
+
 function handleIbCallback_(token, chatId, messageId, callbackId, data) {
   var parts = data.split(":"), action = parts[1], id = parts[2], arg = parts[3] || "";
   var ctx = ibCtxGet_(id);
@@ -4442,6 +4510,7 @@ function handleIbCallback_(token, chatId, messageId, callbackId, data) {
     if (action === "sgp" || action === "sgg" || action === "sgc") cbSetGroup_(cfg, token, chatId, messageId, callbackId, action, id, arg, ctx);
     else if (action === "un") cbUnmapped_(cfg, token, chatId, messageId, callbackId, id, arg, ctx);
     else if (action === "fl") cbFlags_(cfg, token, chatId, messageId, callbackId, id, arg, ctx);
+    else if (action === "ga") cbGroupAllow_(cfg, token, chatId, messageId, callbackId, ctx);
     else answerCallbackQuery(token, callbackId, "Unknown button");
   } catch (e) {
     logToSheet("handleIbCallback_ " + action + " err: " + e);
@@ -4468,6 +4537,8 @@ function sendTelegramMessage(token, chatId, text, replyToId, parseMode, replyMar
   }
   if (replyToId) {
     payload["reply_to_message_id"] = replyToId;
+    // §36 — if the message being answered was deleted meanwhile, send anyway instead of failing.
+    payload["allow_sending_without_reply"] = true;
   }
   if (replyMarkup) {
     payload["reply_markup"] = replyMarkup;
@@ -4480,7 +4551,15 @@ function sendTelegramMessage(token, chatId, text, replyToId, parseMode, replyMar
     "muteHttpExceptions": true
   };
 
-  var response = UrlFetchApp.fetch(url, options);
+  // §36 — a network blip to Telegram used to throw out of here into whatever called it — after an
+  // expense was saved, that read as a failed expense. One retry, then give up quietly (logged).
+  var response;
+  try { response = UrlFetchApp.fetch(url, options); }
+  catch (ne) {
+    Utilities.sleep(1000);
+    try { response = UrlFetchApp.fetch(url, options); }
+    catch (ne2) { logToSheet("💬 [sendTelegramMessage] network error, message not sent: " + ne2); return; }
+  }
   // User/Gemini text can contain unbalanced Markdown ("*", "_") that makes Telegram reject the
   // message with "can't parse entities" — the user would get pure silence although the expense
   // WAS processed. Resend as plain text so the reply always arrives.
@@ -4510,7 +4589,9 @@ function sendTelegramAction(token, chatId, action) {
     "muteHttpExceptions": true
   };
 
-  UrlFetchApp.fetch(url, options);
+  // Cosmetic, and sent BEFORE the message is processed: a network error here used to abort the whole
+  // message before it was even saved for §35 recovery.
+  try { UrlFetchApp.fetch(url, options); } catch (e) { logToSheet("sendTelegramAction skipped: " + e); }
 }
 
 function answerCallbackQuery(token, callbackQueryId, text) {
@@ -4604,9 +4685,19 @@ function setupWebhook(customUrl) {
 // GEMINI_MODELS Script Property: comma-separated model ids, first choice first. "@low" asks that model
 // for thinkingLevel "low" — Google's guidance for simple tasks on 3.8 Flash, whose default is tuned for
 // long agentic work. GEMINI_MODEL (a single id, 1.12.0) is still honoured, as a one-model chain.
-// The default ends with 2.5 Flash, the one model known to work with IronBank's exact request format:
-// if a newer model ever refuses a request, the expense is still logged rather than lost.
-var GEMINI_DEFAULT_CHAIN = "gemini-3.7-flash, gemini-3.8-flash@low, gemini-3.6-flash, gemini-2.5-flash";
+//
+// §36 (Dec 2026) — Google retired two of the four models in the old default without breaking the URLs:
+// gemini-3.7-flash now silently routes to gemini-3.8-flash at its DEFAULT (medium) thinking — the slowest
+// way to call it, and the chain's first choice — and gemini-2.5-flash routes to gemini-3.5-flash-lite.
+// The chain was really two models wearing four names, with the slow one first — and the reply footers
+// from November show 3.6 Flash answering most messages after the 3.8-backed entries failed or stalled.
+// The new default is four real, current, free models, most reliable first: 3.6 Flash; 3.5 Flash-Lite
+// (the fastest, with by far the largest free daily quota — a quick answer beats waiting on a stalled
+// thinker); 3.8 Flash at low thinking; Gemini 4 Hydrogen at low thinking (newest, GA 12 Nov 2026).
+// Retired ids in a GEMINI_MODELS / GEMINI_MODEL setting are swapped for their replacement.
+var GEMINI_DEFAULT_CHAIN = "gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.8-flash@low, gemini-4-hydrogen@low";
+var GEMINI_RETIRED = { "gemini-3.7-flash": "gemini-3.8-flash@low", "gemini-2.5-flash": "gemini-3.5-flash-lite",
+                       "gemini-3.5-flash": "gemini-3.6-flash", "gemini-2.5-pro": "gemini-3.8-flash@low" };
 
 function geminiParseChain_(raw) {
   var out = [], seen = {}, items = String(raw || "").split(",");
@@ -4614,6 +4705,8 @@ function geminiParseChain_(raw) {
     var t = items[i].replace(/^\s+|\s+$/g, ""), low = /@low$/i.test(t);
     if (low) t = t.replace(/@low$/i, "");
     if (!/^[A-Za-z0-9.\-]+$/.test(t)) continue;   // spliced into the URL path — letters, digits, . and - only
+    var rep = GEMINI_RETIRED[t.toLowerCase()];
+    if (rep) { low = /@low$/.test(rep); t = rep.replace(/@low$/, ""); }
     var label = t + (low ? "@low" : "");
     if (seen[label]) continue;
     seen[label] = 1;
@@ -4718,7 +4811,16 @@ function geminiInflightReap_() {
   } catch (e) {}
 }
 
-// Call the chain with one request. Returns { text, model }; throws the last error if every model fails.
+// The answer as JSON, or undefined. Tolerates a ```json fence around it.
+function geminiJson_(text) {
+  if (!text) return undefined;
+  var t = String(text).replace(/^\s+|\s+$/g, "");
+  var fence = t.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fence) t = fence[1];
+  try { return JSON.parse(t); } catch (e) { return undefined; }
+}
+
+// Call the chain with one request. Returns { text, json, model }; throws the last error if every model fails.
 //   429, per-minute  -> next model at once (a burst never shows a Retry button)
 //   429, per-day     -> next model, and this one is skipped for the rest of its quota day
 //   5xx, quick       -> one retry after 1.5s, then the next model
@@ -4760,14 +4862,25 @@ function geminiGenerate_(geminiKey, payload, tag) {
       geminiInflightEnd_(flight);
       var slow = Date.now() - callStart > GEMINI_SLOW_MS;
       if (code === 200) {
-        var answer = "";
-        try { answer = geminiText_(JSON.parse(txt)); } catch (pe) {}
-        if (answer) {
+        var answer = "", finish = "";
+        try {
+          var resp = JSON.parse(txt);
+          answer = geminiText_(resp);
+          finish = (((resp.candidates || [])[0]) || {}).finishReason || "";
+        } catch (pe) {}
+        // §36 — every caller wants JSON, and the answer used to be parsed only AFTER this returned, so
+        // an answer that wasn't valid JSON (cut off at a token limit, wrapped in a ``` fence, or just
+        // malformed) failed the message with "Error parsing transaction" instead of trying the next
+        // model. Parse here, and treat an unparseable answer like no answer.
+        var parsed = geminiJson_(answer);
+        if (parsed !== undefined) {
           if (i > 0) logToSheet("🤖 " + tag + " answered by fallback " + c.label);
           try { geminiRecordUse_(c.label); } catch (ue) {}   // bookkeeping must never fail a message
-          return { text: answer, model: c.label };
+          return { text: answer, json: parsed, model: c.label };
         }
-        lastErr = new Error("Gemini returned no answer (" + c.label + ") — possibly a safety filter or an oversized input.");
+        lastErr = answer
+          ? new Error("Gemini's answer wasn't valid JSON (" + c.label + (finish && finish !== "STOP" ? ", " + finish : "") + ").")
+          : new Error("Gemini returned no answer (" + c.label + (finish ? ", " + finish : "") + ") — possibly a safety filter or an oversized input.");
         break;
       }
       lastErr = new Error("Gemini API error (" + code + ") from " + c.label + ": " + String(txt).substring(0, 400));
