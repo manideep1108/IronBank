@@ -10,7 +10,7 @@
 // (google_apps_script_loader.js). Deployments run whatever is on the branch
 // the loader points at — edit, commit, push to deploy.
 // ============================================================================
-var IRONBANK_VERSION = "1.16.0";
+var IRONBANK_VERSION = "1.17.0";
 var IRONBANK_SCHEMA_VERSION = "1";   // Notion schema generation this code expects (see onboarding.py)
 
 // ==========================================
@@ -1716,12 +1716,21 @@ function resolvePushPlanForParticipants_(cfg, parsed, ownerName, peopleRows) {
   }
 
   var byGroup = {}, splits = parsed.splits || [], ownerShare = 0;
+  // §37 — everyone on the bill in the order they were typed (owner included), for the fan-out
+  // Splitwise note. Entries are the same objects as the bucket participants, so §26 merges show up.
+  var billOrder = [], ownerEntry = null;
   for (var s = 0; s < splits.length; s++) {
     var nml = (splits[s].name || "").toString().toLowerCase().replace(/^\s+|\s+$/g, "");
     // §22 — the owner's share is collected, not discarded. It is never a routed participant (you do
     // not owe yourself), but a single-bucket push can carry it as the payer's own owed_share so the
     // Splitwise expense states the WHOLE bill. See executePushPlan_ for why only single-bucket.
-    if (NOTION_OWNER_ALIASES[nml] === 1 || nml === ownerLower) { ownerShare += parseFloat(splits[s].amount || 0) || 0; continue; }
+    if (NOTION_OWNER_ALIASES[nml] === 1 || nml === ownerLower) {
+      var ownAmt = parseFloat(splits[s].amount || 0) || 0;
+      ownerShare += ownAmt;
+      if (!ownerEntry) { ownerEntry = { name: ownerName.toString(), amount: 0 }; billOrder.push(ownerEntry); }
+      ownerEntry.amount += ownAmt;
+      continue;
+    }
     if (collidingKey[nml]) return { park: "'" + splits[s].name + "' matches more than one person in Notion (duplicate name/alias) — fix Aliases or use Merge Into" };
     var r = routing[nml];
     if (!r || !r.swid) return { park: "'" + splits[s].name + "' not resolved (no Splitwise ID)" };
@@ -1733,12 +1742,60 @@ function resolvePushPlanForParticipants_(cfg, parsed, ownerName, peopleRows) {
     var same = null;
     for (var q = 0; q < byGroup[bucket].length; q++) if (byGroup[bucket][q].swid === r.swid) { same = byGroup[bucket][q]; break; }
     if (same) same.amount = Math.round((same.amount + parseFloat(splits[s].amount || 0)) * 100) / 100;
-    else byGroup[bucket].push({ name: r.name, amount: parseFloat(splits[s].amount || 0), swid: r.swid });
+    else {
+      var entry2 = { name: r.name, amount: parseFloat(splits[s].amount || 0), swid: r.swid };
+      byGroup[bucket].push(entry2);
+      billOrder.push(entry2);
+    }
   }
   var groups = [];
   for (var k in byGroup) groups.push({ gid: parseInt(k, 10), participants: byGroup[k] });
   if (!groups.length) return { park: "no non-owner participants (solo → Notion-only)" };
-  return { groups: groups, ownerShare: Math.round(ownerShare * 100) / 100 };
+  return { groups: groups, ownerShare: Math.round(ownerShare * 100) / 100, billOrder: billOrder };
+}
+
+// §37 — Splitwise Notes line for a fan-out push. When one bill becomes several Splitwise expenses
+// (2+ groups, or group(s) + a direct expense), each sub-expense shows only its own people and never
+// the owner's share (§22), so its Notes carry the whole bill:
+//   "Full bill 4,000: Mangalik 800, Alice 800, Carol 800, Bob 800, Dev 800"
+// Same line on every sub-expense, people in typed order, zero shares left out. The total is the sum
+// of the listed shares, so the line always adds up. The title (description) is untouched.
+var SPLIT_NOTE_MAX_CHARS_ = 1000;
+
+// 4000 -> "4,000", 125000 -> "1,25,000" (Indian grouping), 333.333 -> "333.33". Hand-rolled because
+// Intl locale data is not guaranteed in Apps Script.
+function formatNoteAmount_(n) {
+  var r = Math.round((parseFloat(n) || 0) * 100) / 100;
+  var neg = r < 0; if (neg) r = -r;
+  var parts = (r % 1 === 0 ? String(r) : r.toFixed(2)).split(".");
+  var intPart = parts[0];
+  if (intPart.length > 3) {
+    var last3 = intPart.substring(intPart.length - 3), rest = intPart.substring(0, intPart.length - 3);
+    intPart = rest.replace(/\B(?=(\d{2})+(?!\d))/g, ",") + "," + last3;
+  }
+  return (neg ? "-" : "") + intPart + (parts[1] ? "." + parts[1] : "");
+}
+
+function formatFullBillNote_(billOrder) {
+  var people = [], total = 0;
+  for (var i = 0; i < (billOrder || []).length; i++) {
+    var amt = Math.round((parseFloat(billOrder[i].amount) || 0) * 100) / 100;
+    if (amt <= 0) continue;
+    people.push(billOrder[i].name + " " + formatNoteAmount_(amt));
+    total += amt;
+  }
+  if (!people.length) return "";
+  var head = "Full bill " + formatNoteAmount_(total) + ": ";
+  var line = head + people.join(", ");
+  if (line.length <= SPLIT_NOTE_MAX_CHARS_) return line;
+  // Rare (very large bills): keep whole entries and say how many were left out.
+  var kept = [];
+  for (var j = 0; j < people.length; j++) {
+    var more = ", ...and " + (people.length - j - 1) + " more";
+    if ((head + kept.concat([people[j]]).join(", ") + more).length > SPLIT_NOTE_MAX_CHARS_) break;
+    kept.push(people[j]);
+  }
+  return head + kept.join(", ") + ", ...and " + (people.length - kept.length) + " more";
 }
 
 // §13b/§17 — create one Splitwise expense: the owner is the payer, participants owe their shares.
@@ -1747,12 +1804,14 @@ function resolvePushPlanForParticipants_(cfg, parsed, ownerName, peopleRows) {
 // `cost` the whole bill instead of just what the others owe, which is what lets Splitwise hold the
 // complete record. It is balance-neutral: Splitwise nets paid − owed, and (cost − ownerShare) is the
 // participants' sum either way, so what everyone owes the payer is unchanged.
-function pushGroupExpense_(token, ownerId, gid, participants, description, date, ownerShare) {
+// §37 — `details` (optional) becomes the expense's Splitwise Notes; the title stays `description`.
+function pushGroupExpense_(token, ownerId, gid, participants, description, date, ownerShare, details) {
   var own = parseFloat(ownerShare || 0) || 0;
   if (own < 0) own = 0;
   var cost = own;
   for (var i = 0; i < participants.length; i++) cost += participants[i].amount;
   var payload = { cost: cost.toFixed(2), description: description, currency_code: "INR" };
+  if (details) payload["details"] = details;
   if (gid) payload["group_id"] = String(gid);
   if (date) payload["date"] = date;
   payload["users__0__user_id"] = String(ownerId);
@@ -1789,9 +1848,12 @@ function executePushPlan_(cfg, token, parsed, ownerName, peopleRows) {
   // group's total with money that has nothing to do with the people in it — visible to THEM, to fix a
   // bookkeeping detail of ours. Multi-group pushes therefore keep the owner's share Notion-only.
   var planOwnerShare = (plan.groups.length === 1) ? (parseFloat(plan.ownerShare || 0) || 0) : 0;
+  // §37 — a fan-out sub-expense shows only part of the bill, so each one gets the whole bill in its
+  // Notes. A single-bucket push already states the whole bill itself (§22), so it needs no note.
+  var billNote = (plan.groups.length > 1) ? formatFullBillNote_(plan.billOrder) : "";
   for (var i = 0; i < plan.groups.length; i++) {
     var gp = plan.groups[i];
-    var res = pushGroupExpense_(token, ownerId, gp.gid, gp.participants, parsed.description, (parsed.date || "").toString().substring(0, 10), planOwnerShare);
+    var res = pushGroupExpense_(token, ownerId, gp.gid, gp.participants, parsed.description, (parsed.date || "").toString().substring(0, 10), planOwnerShare, billNote);
     if (!res.success) {
       for (var d = 0; d < created.length; d++) {
         if (!swDeleteExpense_(token, created[d])) logToSheet("executePushPlan_: rollback delete FAILED for " + created[d] + " — remove it in Splitwise manually");
